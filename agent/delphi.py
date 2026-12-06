@@ -42,7 +42,10 @@ class DelphiClient:
                 "and export it; see RUNBOOK.md."
             )
         self.api_key = api_key
-        self.session = session or requests.Session()
+        # Always use a private session: the Delphi Bearer token must never
+        # leak onto a session shared with fetchers or the Gemini judge.
+        # Any session passed in is deliberately ignored for this reason.
+        self.session = requests.Session()
         self.session.headers.update(
             {
                 "Authorization": f"Bearer {api_key}",

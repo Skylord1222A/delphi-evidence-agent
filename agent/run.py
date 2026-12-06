@@ -103,7 +103,11 @@ def run(live: bool, max_submissions: int, market_filter: str | None, accept_term
     client = None
     if live:
         try:
-            client = DelphiClient(session)
+            # DelphiClient() with NO shared session: its own private session
+            # carries the Delphi Bearer token. Passing the shared fetcher/
+            # judge session here used to mutate it, leaking the Delphi key
+            # as a Bearer token to GitHub (401) and to Google. Never share.
+            client = DelphiClient()
             limits = client.get_limits()
             print("limits:", limits.get("data", limits))
             data = limits.get("data", limits)
