@@ -72,6 +72,11 @@ def _extract_json(text: str) -> dict:
     return json.loads(text)
 
 
+def _scrub_key(text: object) -> str:
+    """Strip any ?key=/&key= token from error text so a key can never be logged."""
+    return re.sub(r"([?&]key=)[^&\s\"']+", r"\1REDACTED", str(text))
+
+
 def judge_evidence(evidence: Evidence, session: requests.Session | None = None) -> Verdict:
     """Score one verified fact with Gemini. Returns a Verdict (never raises)."""
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
@@ -90,19 +95,36 @@ def judge_evidence(evidence: Evidence, session: requests.Session | None = None) 
     )
     s = session or requests.Session()
     url = config.GEMINI_API_URL.format(model=config.GEMINI_MODEL)
-    try:
-        resp = s.post(
-            url,
-            params={"key": api_key},
-            headers={"Content-Type": "application/json", "User-Agent": config.USER_AGENT},
-            json={"contents": [{"parts": [{"text": prompt}]}]},            timeout=60,
-        )
-        resp.raise_for_status()
-        data = resp.json()
-        text = data["candidates"][0]["content"]["parts"][0]["text"]
-        parsed = _extract_json(text)
-    except Exception as exc:  # noqa: BLE001 - judge failure is a verdict, not a crash
-        return Verdict(error=f"Gemini judge call failed: {exc}")
+    payload = {
+        "contents": [{"parts": [{"text": prompt}]}],
+        # Force strict JSON so fast/lite models cannot wrap the verdict in
+        # prose or code fences that would fail to parse.
+        "generationConfig": {"responseMimeType": "application/json"},
+    }
+    last_error = ""
+    for attempt in range(2):
+        try:
+            resp = s.post(
+                url,
+                headers={
+                    "Content-Type": "application/json",
+                    "x-goog-api-key": api_key,
+                    "User-Agent": config.USER_AGENT,
+                },
+                json=payload,
+                timeout=60,
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            text = data["candidates"][0]["content"]["parts"][0]["text"]
+            parsed = _extract_json(text)
+            break
+        except requests.HTTPError as exc:  # 4xx/5xx: retrying cannot help
+            return Verdict(error=f"Gemini judge call failed: {_scrub_key(exc)}")
+        except Exception as exc:  # timeout/connection/parse: retry once
+            last_error = _scrub_key(exc)
+            if attempt == 1:
+                return Verdict(error=f"Gemini judge call failed: {last_error}")
     try:
         scores = {c: int(parsed["scores"][c]) for c in config.JUDGE_CRITERIA}
         scores = {c: max(0, min(2, v)) for c, v in scores.items()}
