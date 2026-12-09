@@ -3,8 +3,10 @@
 For each target market the agent fetches the AUTHORITATIVE source
 itself — never news — and computes the threshold in code:
 
-- Releases: GitHub Releases API (Kubernetes, Bun), nodejs.org/dist/index.json,
-  go.dev release page. Cross-check: the matching GitHub tags API.
+- Releases: GitHub Releases API (Kubernetes v1.37.4 and v1.38.0-rc.1, Bun),
+  nodejs.org/dist/index.json, go.dev release page, and drupal.org's
+  release-history XML (Drupal 12.0.0). Cross-check: the matching GitHub
+  tags API, and the drupal.org git tag for Drupal.
 - Official statistics: the agency's own API/page, parsed per agency:
   UK ONS (release page + GDP bulletin, cross-checked against the ONS
   monthly GDP dataset API), INEGI (Sala de Prensa feed, Spanish bulletin
@@ -27,6 +29,7 @@ the agent re-polls on later runs.
 from __future__ import annotations
 
 import re
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from urllib.parse import urljoin
@@ -125,7 +128,7 @@ def _fetch_go(session: requests.Session, market: Market) -> Evidence:
 def _fetch_kubernetes(session: requests.Session, market: Market) -> Evidence:
     """Will Kubernetes v1.37.4 be a GitHub release by 10 Dec?"""
     url = "https://api.github.com/repos/kubernetes/kubernetes/releases"
-    releases = _github_releases(session, "kubernetes/kubernetes")
+    releases = _github_releases(session, "kubernetes/kubernetes", per_page=30)
     found = next((r for r in releases if r.get("tag_name") == "v1.37.4"), None)
     latest = releases[0] if releases else {}
     try:
@@ -145,6 +148,61 @@ def _fetch_kubernetes(session: requests.Session, market: Market) -> Evidence:
                     "GitHub kubernetes/kubernetes releases", now,
                     f"latest release {latest.get('tag_name')} published {latest.get('published_at')}",
                     cross, False)
+
+
+def _parse_utc(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    return datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+
+# Kubernetes v1.38.0-rc.1: exact tag, published GitHub release (a bare tag
+# does not count), publication strictly after listing and by the deadline.
+_K8S_RC_TAG = "v1.38.0-rc.1"
+_K8S_RC_PUBLISHED_AFTER = datetime(2026, 12, 7, 11, 47, 36, 642000, tzinfo=timezone.utc)
+_K8S_RC_DEADLINE = datetime(2026, 12, 10, 6, 0, 0, tzinfo=timezone.utc)
+
+
+def _fetch_kubernetes_rc(session: requests.Session, market: Market) -> Evidence:
+    """Will Kubernetes v1.38.0-rc.1 be published as a GitHub release by 10 Dec 06:00?"""
+    url = "https://api.github.com/repos/kubernetes/kubernetes/releases"
+    releases = _github_releases(session, "kubernetes/kubernetes", per_page=30)
+    found = next((r for r in releases if r.get("tag_name") == _K8S_RC_TAG), None)
+    latest_138 = next((r for r in releases if (r.get("tag_name") or "").startswith("v1.38.")), {})
+    try:
+        tags = _github_tags(session, "kubernetes/kubernetes", per_page=50)
+        tag_listed: bool | None = _K8S_RC_TAG in tags
+        cross = f"GitHub tags API {'lists' if tag_listed else 'does not list'} {_K8S_RC_TAG}"
+    except Exception as exc:  # noqa: BLE001
+        tag_listed = None
+        cross = f"GitHub cross-check failed: {exc}"
+    now = _now()
+    if found:
+        published_at = _parse_utc(found.get("published_at"))
+        if published_at and _K8S_RC_PUBLISHED_AFTER < published_at <= _K8S_RC_DEADLINE:
+            if tag_listed is False:
+                return _skip(market, url, "GitHub kubernetes/kubernetes releases", now,
+                             f"release {_K8S_RC_TAG} exists but the tags API does not list it — "
+                             "sources disagree, not submitting")
+            return Evidence(
+                market,
+                f"Kubernetes {_K8S_RC_TAG} is published as a GitHub release "
+                f"({found.get('published_at')}).",
+                "yes", "https://github.com/kubernetes/kubernetes/releases",
+                "GitHub kubernetes/kubernetes releases", now,
+                f"{_K8S_RC_TAG} published {found.get('published_at')}", cross, True)
+        return _skip(market, url, "GitHub kubernetes/kubernetes releases", now,
+                     f"{_K8S_RC_TAG} exists with published_at {found.get('published_at')}, "
+                     "outside the market window (after 2026-12-07T11:47:36Z and by 2026-12-10T06:00Z)")
+    return Evidence(
+        market,
+        f"As of {now.strftime('%Y-%m-%d %H:%M UTC')}, Kubernetes {_K8S_RC_TAG} is NOT "
+        f"published as a GitHub release; latest v1.38 pre-release is "
+        f"{latest_138.get('tag_name')} ({latest_138.get('published_at')}).",
+        "no", "https://github.com/kubernetes/kubernetes/releases",
+        "GitHub kubernetes/kubernetes releases", now,
+        f"latest v1.38 pre-release {latest_138.get('tag_name')} "
+        f"published {latest_138.get('published_at')}", cross, False)
 
 
 def _fetch_bun(session: requests.Session, market: Market) -> Evidence:
@@ -200,6 +258,101 @@ def _fetch_node(session: requests.Session, market: Market) -> Evidence:
                     "no", url, "nodejs.org/dist/index.json", now,
                     f"latest v26 entry {latest26.get('version')} dated {latest26.get('date')}",
                     cross, False)
+
+
+# Drupal 12.0.0: only the exact stable version 12.0.0 counts (alpha/beta/rc
+# do not); the release must be published on drupal.org in the market window.
+_DRUPAL_HISTORY_URL = "https://updates.drupal.org/release-history/drupal/current"
+_DRUPAL_TAG_URL = (
+    "https://git.drupalcode.org/api/v4/projects/project%2Fdrupal/repository/tags/12.0.0"
+)
+_DRUPAL_PUBLISHED_AFTER = datetime(2026, 12, 7, 12, 4, 54, 57000, tzinfo=timezone.utc)
+_DRUPAL_DEADLINE = datetime(2026, 12, 10, 12, 0, 0, tzinfo=timezone.utc)
+
+
+def _drupal_release_history(session: requests.Session) -> list[tuple[str, str, str]]:
+    """(version, epoch-date, status) for every release drupal.org lists."""
+    # Plain agent UA: updates.drupal.org serves an HTML challenge to
+    # browser UAs but the XML update service to non-browser clients.
+    resp = _get(session, _DRUPAL_HISTORY_URL, accept="application/xml")
+    root = ET.fromstring(resp.text)
+    out = []
+    for rel in root.findall(".//release"):
+        out.append(((rel.findtext("version") or "").strip(),
+                    (rel.findtext("date") or "").strip(),
+                    (rel.findtext("status") or "").strip()))
+    return out
+
+
+def _drupal_tag_exists(session: requests.Session) -> bool | None:
+    try:
+        resp = session.get(_DRUPAL_TAG_URL, headers={"User-Agent": BROWSER_UA}, timeout=30)
+        if resp.status_code == 404:
+            return False
+        resp.raise_for_status()
+        return True
+    except Exception:  # noqa: BLE001 - cross-check failure is recorded, not fatal
+        return None
+
+
+def _fetch_drupal_12(session: requests.Session, market: Market) -> Evidence:
+    """Will Drupal 12.0.0 stable be published on drupal.org by 10 Dec 12:00?"""
+    now = _now()
+    try:
+        releases = _drupal_release_history(session)
+    except Exception as exc:  # noqa: BLE001
+        return _skip(market, _DRUPAL_HISTORY_URL, "drupal.org release history", now,
+                     f"drupal.org release history fetch failed: {exc}")
+    stable = next((r for r in releases if r[0] == "12.0.0"), None)
+    latest_12 = next((r for r in releases if r[0].startswith("12.0.0-") and r[1]), None)
+    tag_exists = _drupal_tag_exists(session)
+    if tag_exists is True:
+        cross = "git.drupalcode.org tag 12.0.0 exists"
+    elif tag_exists is False:
+        cross = "git.drupalcode.org tag 12.0.0 does not exist (HTTP 404)"
+    else:
+        cross = "git.drupalcode.org tag cross-check failed"
+    if stable:
+        version, date_s, status = stable
+        if status != "published":
+            return _skip(market, _DRUPAL_HISTORY_URL, "drupal.org release history", now,
+                         f"12.0.0 is in the release history with status {status!r}, not published")
+        try:
+            published = datetime.fromtimestamp(int(date_s), timezone.utc)
+        except (TypeError, ValueError):
+            return _skip(market, _DRUPAL_HISTORY_URL, "drupal.org release history", now,
+                         f"12.0.0 release date {date_s!r} is unparseable")
+        if not (_DRUPAL_PUBLISHED_AFTER < published <= _DRUPAL_DEADLINE):
+            return _skip(market, _DRUPAL_HISTORY_URL, "drupal.org release history", now,
+                         f"12.0.0 is published ({published.isoformat()}) but outside the market "
+                         "window (after 2026-12-07T12:04:54Z and by 2026-12-10T12:00Z)")
+        if tag_exists is False:
+            return _skip(market, _DRUPAL_HISTORY_URL, "drupal.org release history", now,
+                         "release history lists 12.0.0 as published but the git tag 12.0.0 "
+                         "is missing — sources disagree, not submitting")
+        return Evidence(
+            market,
+            f"Drupal 12.0.0 stable is published on drupal.org's release history with "
+            f"publication time {published.strftime('%Y-%m-%d %H:%M UTC')}.",
+            "yes", _DRUPAL_HISTORY_URL, "drupal.org release history", now,
+            f"12.0.0 published {published.strftime('%Y-%m-%d %H:%M UTC')}", cross, True)
+    if latest_12:
+        latest_pub = datetime.fromtimestamp(int(latest_12[1]), timezone.utc)
+        latest_txt = (f"latest 12.0.0 pre-release is {latest_12[0]} "
+                      f"(published {latest_pub.strftime('%Y-%m-%d %H:%M UTC')}); "
+                      "pre-releases do not count")
+    else:
+        latest_txt = "no 12.0.0 pre-releases are listed either"
+    if tag_exists is True:
+        return _skip(market, _DRUPAL_HISTORY_URL, "drupal.org release history", now,
+                     "git tag 12.0.0 exists but the release history has no published 12.0.0 "
+                     "— sources disagree, not submitting")
+    return Evidence(
+        market,
+        f"As of {now.strftime('%Y-%m-%d %H:%M UTC')}, drupal.org's release history lists "
+        f"no published Drupal 12.0.0 stable release; {latest_txt}.",
+        "no", _DRUPAL_HISTORY_URL, "drupal.org release history", now,
+        f"no published 12.0.0; {latest_txt}", cross, False)
 
 
 # --- Official statistics -------------------------------------------------
@@ -673,8 +826,12 @@ def fetch_evidence(session: requests.Session, market: Market) -> Evidence:
     q = market.question.lower()
     if "go 1.27.5" in q or "go.dev" in q:
         return _fetch_go(session, market)
+    if "kubernetes v1.38.0-rc.1" in q:
+        return _fetch_kubernetes_rc(session, market)
     if "kubernetes v1.37.4" in q:
         return _fetch_kubernetes(session, market)
+    if "drupal" in q and "12.0.0" in q:
+        return _fetch_drupal_12(session, market)
     if "bun" in q and "v1.4.6" in q:
         return _fetch_bun(session, market)
     if "node" in q and "v26.14.0" in q:
